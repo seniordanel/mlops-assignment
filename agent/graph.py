@@ -16,6 +16,7 @@ conditional router following the same shape.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 from dataclasses import dataclass, field
@@ -112,41 +113,63 @@ def execute_node(state: AgentState) -> dict:
 
 
 def verify_node(state: AgentState) -> dict:
-    """Decide whether state.execution plausibly answers state.question.
-
-    Follow the generate_sql_node pattern: build messages from the VERIFY_*
-    prompts, call llm(), parse the reply. Ask the model for a small JSON object
-    like {"ok": bool, "issue": str} and parse it defensively - the model may
-    wrap it in prose or fences. state.execution.render() gives you a compact
-    view of the rows or error to feed into the prompt.
-
-    Return: {"verify_ok": <bool>, "verify_issue": <str>}.
-    What counts as "not plausible" is yours to define - see the Phase 3 targets
-    in the README.
-    """
-    raise NotImplementedError("Implement in Phase 3")
+    """Decide whether state.execution plausibly answers state.question."""
+    execution_str = state.execution.render() if state.execution else "No execution result"
+    response = llm().invoke([
+        ("system", prompts.VERIFY_SYSTEM),
+        ("user", prompts.VERIFY_USER.format(
+            question=state.question,
+            schema=state.schema,
+            sql=state.sql,
+            execution_result=execution_str
+        ))
+    ])
+    
+    content = response.content.strip()
+    match = re.search(r"```(?:json)?\s*({.*?})\s*```", content, re.DOTALL | re.IGNORECASE)
+    if match:
+        content = match.group(1)
+        
+    try:
+        parsed = json.loads(content)
+        return {
+            "verify_ok": bool(parsed.get("ok", False)),
+            "verify_issue": str(parsed.get("issue", ""))
+        }
+    except Exception as e:
+        return {
+            "verify_ok": False,
+            "verify_issue": f"Failed to parse JSON: {content}"
+        }
 
 
 def revise_node(state: AgentState) -> dict:
-    """Produce a revised SQL query given state.verify_issue and the prior attempt.
-
-    Same shape as generate_sql_node, but the prompt should include the failing
-    SQL, its execution result, and the verifier's complaint so the model can fix
-    it. Bump the iteration counter the same way generate_sql_node does so the
-    loop terminates.
-
-    Return: {"sql": <str>, "iteration": state.iteration + 1, ...}.
-    """
-    raise NotImplementedError("Implement in Phase 3")
+    """Produce a revised SQL query given state.verify_issue and the prior attempt."""
+    execution_str = state.execution.render() if state.execution else "No execution result"
+    response = llm().invoke([
+        ("system", prompts.REVISE_SYSTEM),
+        ("user", prompts.REVISE_USER.format(
+            question=state.question,
+            schema=state.schema,
+            sql=state.sql,
+            execution_result=execution_str,
+            issue=state.verify_issue
+        ))
+    ])
+    
+    sql = _extract_sql(response.content)
+    return {
+        "sql": sql,
+        "iteration": state.iteration + 1,
+        "history": state.history + [{"node": "revise", "sql": sql}],
+    }
 
 
 def route_after_verify(state: AgentState) -> str:
-    """Conditional router: return "revise" to loop, "end" to terminate.
-
-    Two reasons to end: the verifier was happy (state.verify_ok), or you've hit
-    the iteration cap (state.iteration >= MAX_ITERATIONS). Otherwise, revise.
-    """
-    raise NotImplementedError("Implement in Phase 3")
+    """Conditional router: return "revise" to loop, "end" to terminate."""
+    if state.verify_ok or state.iteration >= MAX_ITERATIONS:
+        return "end"
+    return "revise"
 
 
 # ---- Graph wiring -----------------------------------------------------

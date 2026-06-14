@@ -58,19 +58,81 @@ def matches(gold_rows: list[tuple] | None, pred_rows: list[tuple] | None) -> boo
 
 def eval_one(question: dict, agent_url: str) -> dict:
     """Score one question. Return a dict capturing per-iteration correctness."""
-    raise NotImplementedError("Phase 5")
+    q_text = question["question"]
+    db_id = question["db_id"]
+    gold_sql = question["gold_sql"]
+
+    # 1. Evaluate the gold SQL
+    gold_ok, gold_rows, gold_err = run_sql(db_id, gold_sql)
+
+    # 2. Call the agent
+    try:
+        resp = httpx.post(agent_url, json={"question": q_text, "db": db_id}, timeout=120.0)
+        resp.raise_for_status()
+        data = resp.json()
+    except Exception as e:
+        data = {"sql": "", "history": [], "iterations": 0}
+
+    final_sql = data.get("sql", "")
+    pred_ok, pred_rows, pred_err = run_sql(db_id, final_sql) if final_sql else (False, None, "No SQL")
+    final_match = matches(gold_rows, pred_rows) if gold_ok and pred_ok else False
+
+    # 3. Assess history to get per-iteration correctness
+    history = data.get("history", [])
+    iter_correctness = []
+    
+    if not history:
+        iter_correctness.append(final_match)
+    else:
+        for step in history:
+            if step["node"] in ("generate_sql", "revise"):
+                step_sql = step["sql"]
+                step_ok, step_rows, step_err = run_sql(db_id, step_sql)
+                step_match = matches(gold_rows, step_rows) if gold_ok and step_ok else False
+                iter_correctness.append(step_match)
+
+    return {
+        "question": q_text,
+        "db_id": db_id,
+        "final_match": final_match,
+        "iterations": len(iter_correctness),
+        "iter_correctness": iter_correctness,
+        "gold_error": gold_err
+    }
 
 
 def summarize(results: list[dict]) -> dict:
-    """Aggregate per-question results.
-
-    Per-iteration carry-forward: if the agent terminated at iteration j < k
-    (verify said ok at j, or it hit MAX_ITERATIONS at j < k), treat the
-    question's iteration-k result as identical to its iteration-j result.
-    The agent stopped emitting; whatever it had at termination is what
-    would have been served had we polled at iteration k.
-    """
-    raise NotImplementedError("Phase 5")
+    """Aggregate per-question results."""
+    max_iters = 0
+    for r in results:
+        max_iters = max(max_iters, len(r.get("iter_correctness", [])))
+        
+    max_iters = max(max_iters, 1)
+    
+    iter_pass_rates = {}
+    for i in range(max_iters):
+        passes = 0
+        total = len(results)
+        for r in results:
+            ic = r.get("iter_correctness", [])
+            if not ic:
+                idx = 0
+                is_pass = False
+            else:
+                idx = min(i, len(ic) - 1)
+                is_pass = ic[idx]
+            if is_pass:
+                passes += 1
+        iter_pass_rates[f"iter_{i}"] = passes / total if total > 0 else 0.0
+        
+    final_passes = sum(1 for r in results if r.get("final_match"))
+    overall = final_passes / len(results) if results else 0.0
+    
+    return {
+        "overall_pass_rate": overall,
+        "per_iteration_pass_rate": iter_pass_rates,
+        "total_questions": len(results)
+    }
 
 
 # ---------- Main (provided) --------------------------------------------
